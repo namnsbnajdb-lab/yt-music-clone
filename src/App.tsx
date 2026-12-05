@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { AlbumResult, ArtistResult, Playlist, RepeatMode, Song } from './types';
 import { getSongDetails, playableUrl, primaryArtistName, searchAlbums, searchArtists, searchSongs, artistLine } from './services/musicApi';
+import { setupMediaSessionHandlers, updateMediaSession } from './services/mediaSession';
 import { getYoutubeAudioUrl, searchYoutube } from './services/youtubeApi';
 import { fetchLyrics, type FetchLyricsResult } from './services/lyricsApi';
 import {
@@ -548,6 +549,41 @@ export default function App() {
     saveVolume(clamped);
     if (audioRef.current) audioRef.current.volume = clamped;
   }, []);
+
+  // --- Media Session API: lock-screen / notification controls + background
+  // playback on Android Chrome. Guarded inside the service — no-ops where
+  // the browser has no mediaSession. Wired to the real <audio> element.
+  useEffect(() => {
+    setupMediaSessionHandlers({
+      onPlay: () => {
+        const audio = audioRef.current;
+        if (audio && audio.paused && current) {
+          void audio.play().catch(() => undefined);
+        }
+      },
+      onPause: () => {
+        audioRef.current?.pause();
+      },
+      onPrevious: playPrev,
+      onNext: playNext,
+      onSeekTo: seek,
+      onSeekBy: (delta) => {
+        const audio = audioRef.current;
+        if (!audio) return;
+        const next = Math.min(
+          Math.max(0, audio.currentTime + delta),
+          audio.duration || Number.POSITIVE_INFINITY,
+        );
+        audio.currentTime = next;
+        setCurrentTime(next);
+      },
+    });
+  }, [current, playPrev, playNext, seek]);
+
+  // Keep the lock-screen metadata + play/pause state in sync with the track.
+  useEffect(() => {
+    updateMediaSession(current, isPlaying);
+  }, [current, isPlaying]);
 
   const onAudioError = useCallback(() => {
     const audio = audioRef.current;
