@@ -147,3 +147,22 @@ export function saveVolume(volume: number): void {
     // Ignored
   }
 }
+
+// --- Autoplay (Up Next) --------------------------------------------------
+const AUTOPLAY_KEY = `${PREFIX}_autoplay_v1`;
+
+export function getAutoplayOn(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTOPLAY_KEY);
+    return raw === null ? true : raw !== 'off';
+  } catch {
+    return true;
+  }
+}
+export function saveAutoplayOn(on: boolean): void {
+  try {
+    localStorage.setItem(AUTOPLAY_KEY, on ? 'on' : 'off');
+  } catch {
+    // Ignored
+  }
+}

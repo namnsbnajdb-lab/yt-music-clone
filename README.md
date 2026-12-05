@@ -1,4 +1,4 @@
-# YT Music Clone — v2 (live)
+# YT Music Clone — v3 (live)
 
 A YouTube Music-style web player. **No sign-in, no sign-up, no account.**
 Playlists, Liked songs, Library, History, Queue and recent searches are

@@ -2,7 +2,7 @@
 // (src/services/musicApi.ts). Same API base, same normalisation, plus a
 // `source: 'jiosaavn'` tag on every track so the player knows the stream
 // URL is already on the track (no lazy resolution needed).
-import type { Artist, DownloadOption, ImageVariant, SearchResponse, Song } from '../types';
+import type { AlbumResult, Artist, ArtistResult, DownloadOption, ImageVariant, SearchResponse, Song } from '../types';
 
 const API_BASE = 'https://jiosavanapiryden.vercel.app/api';
 const TIMEOUT_MS = 12_000;
@@ -156,6 +156,97 @@ export async function getSongDetails(id: string, signal?: AbortSignal): Promise<
 
 export function artistLine(song: Song): string {
   return [...song.artists, ...song.featuredArtists].map((artist) => artist.name).filter(Boolean).join(', ') || 'Unknown artist';
+}
+
+/** Primary artist name of a track (first primary artist, else the line). */
+export function primaryArtistName(song: Song): string {
+  const first = song.artists[0]?.name?.trim();
+  if (first) return first.split(/[,&/]/)[0].trim() || first;
+  return artistLine(song).split(/[,&/]/)[0].trim() || 'Unknown artist';
+}
+
+// --- Artists / Albums (Explore + Search tabs) ---------------------------
+/** /search/artists returns { success, data: { total, results: [...] } }. */
+export function normalizeArtist(value: unknown): ArtistResult | null {
+  const raw = record(value);
+  const name = text(raw.name);
+  if (!name) return null;
+  const variants = images(raw.image);
+  return {
+    id: text(raw.id),
+    name,
+    role: text(raw.role),
+    image: variants,
+    artwork: variants.find((item) => item.quality === '150x150')?.url || variants.at(-1)?.url,
+  };
+}
+
+export async function searchArtists(
+  query: string,
+  page = 0,
+  limit = 10,
+  signal?: AbortSignal,
+): Promise<{ results: ArtistResult[]; total: number }> {
+  const clean = query.trim().slice(0, 120);
+  if (!clean) throw new Error('Enter an artist to search for.');
+  const payload = record(
+    await getJson(
+      '/search/artists',
+      { query: clean, page: Math.max(0, Math.floor(page)), limit: Math.min(20, Math.max(1, Math.floor(limit))) },
+      signal,
+    ),
+  );
+  if (payload.success !== true) throw new Error('The music catalog could not complete this search.');
+  const data = record(payload.data);
+  if (!Array.isArray(data.results)) throw new Error('The music service returned an unexpected search response.');
+  return {
+    results: data.results.map(normalizeArtist).filter((a): a is ArtistResult => Boolean(a)),
+    total: typeof data.total === 'number' && Number.isFinite(data.total) ? Math.max(0, data.total) : 0,
+  };
+}
+
+/** /search/albums returns { success, data: { total, results: [...] } }. */
+export function normalizeAlbum(value: unknown): AlbumResult | null {
+  const raw = record(value);
+  const name = text(raw.name);
+  if (!name) return null;
+  const variants = images(raw.image);
+  const artistValues = record(raw.artists);
+  const primary = artists(artistValues.primary);
+  const yearRaw = raw.year;
+  return {
+    id: text(raw.id),
+    name,
+    artist: primary[0]?.name || text(raw.description) || undefined,
+    year: typeof yearRaw === 'number' ? String(yearRaw) : text(yearRaw),
+    language: text(raw.language),
+    image: variants,
+    artwork: variants.find((item) => item.quality === '150x150')?.url || variants.at(-1)?.url,
+  };
+}
+
+export async function searchAlbums(
+  query: string,
+  page = 0,
+  limit = 10,
+  signal?: AbortSignal,
+): Promise<{ results: AlbumResult[]; total: number }> {
+  const clean = query.trim().slice(0, 120);
+  if (!clean) throw new Error('Enter an album to search for.');
+  const payload = record(
+    await getJson(
+      '/search/albums',
+      { query: clean, page: Math.max(0, Math.floor(page)), limit: Math.min(20, Math.max(1, Math.floor(limit))) },
+      signal,
+    ),
+  );
+  if (payload.success !== true) throw new Error('The music catalog could not complete this search.');
+  const data = record(payload.data);
+  if (!Array.isArray(data.results)) throw new Error('The music service returned an unexpected search response.');
+  return {
+    results: data.results.map(normalizeAlbum).filter((a): a is AlbumResult => Boolean(a)),
+    total: typeof data.total === 'number' && Number.isFinite(data.total) ? Math.max(0, data.total) : 0,
+  };
 }
 
 /** Highest-quality stream URL on the track (JioSaavn serves up to 320kbps). */

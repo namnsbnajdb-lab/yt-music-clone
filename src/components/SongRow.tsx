@@ -32,13 +32,18 @@ export function SongRow({ song, isCurrent, isPlaying, isLiked, onPlay, onToggleL
         onClick={() => onPlay(song)}
         style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1, minWidth: 0, textAlign: 'left' }}
       >
-        {song.artwork ? (
-          <img className="thumb" src={song.artwork} alt="" loading="lazy" />
-        ) : (
-          <span className="thumb" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-2)' }}>
-            <Music2 size={20} />
+        <span className="thumb-wrap">
+          {song.artwork ? (
+            <img className="thumb" src={song.artwork} alt="" loading="lazy" />
+          ) : (
+            <span className="thumb" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-2)' }}>
+              <Music2 size={20} />
+            </span>
+          )}
+          <span className="thumb-play" aria-hidden="true">
+            {isCurrent && isPlaying ? <Pause size={18} /> : <Play size={18} fill="currentColor" />}
           </span>
-        )}
+        </span>
         <span className="song-meta">
           <span className="song-title" style={{ display: 'block' }}>
             {isCurrent && isPlaying ? <Play size={13} style={{ display: 'inline', marginRight: 4, verticalAlign: -1 }} /> : null}

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
+  ChevronRight,
+  Compass,
   Heart,
   History,
   Home,
@@ -15,14 +17,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { Playlist, RepeatMode, Song } from './types';
-import { getSongDetails, playableUrl, searchSongs, artistLine } from './services/musicApi';
+import type { AlbumResult, ArtistResult, Playlist, RepeatMode, Song } from './types';
+import { getSongDetails, playableUrl, primaryArtistName, searchAlbums, searchArtists, searchSongs, artistLine } from './services/musicApi';
 import { getYoutubeAudioUrl, searchYoutube } from './services/youtubeApi';
 import { fetchLyrics, type FetchLyricsResult } from './services/lyricsApi';
 import {
   addSearchQuery,
   addSongToHistory,
   clearHistory,
+  getAutoplayOn,
   getLastPlayedSong,
   getLikedSongs,
   getPlaylists,
@@ -32,6 +35,7 @@ import {
   getSavedVolume,
   newPlaylistId,
   removeSearchQuery,
+  saveAutoplayOn,
   saveLikedSongs,
   savePlaylists,
   saveQueue,
@@ -40,10 +44,11 @@ import {
 } from './services/storage';
 import { SongRow } from './components/SongRow';
 import { ShelfCard } from './components/ShelfCard';
+import { Explore } from './components/Explore';
 import { Player, type FullTab } from './components/Player';
 
-type Tab = 'home' | 'search' | 'library';
-type SearchSource = 'songs' | 'youtube';
+type Tab = 'home' | 'explore' | 'search' | 'library';
+type SearchFilter = 'songs' | 'youtube' | 'artists' | 'albums';
 
 interface Shelf {
   loading: boolean;
@@ -62,6 +67,7 @@ export default function App() {
   const resolveToken = useRef(0);
   const toastTimer = useRef<number | null>(null);
   const lyricsToken = useRef(0);
+  const shelfRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const [tab, setTab] = useState<Tab>('home');
 
@@ -73,7 +79,7 @@ export default function App() {
   // --- Search ---
   const [query, setQuery] = useState('');
   const [searchInput, setSearchInput] = useState('');
-  const [searchSource, setSearchSource] = useState<SearchSource>('songs');
+  const [searchFilter, setSearchFilter] = useState<SearchFilter>('songs');
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [songResults, setSongResults] = useState<Song[]>([]);
@@ -82,7 +88,15 @@ export default function App() {
   const [ytResults, setYtResults] = useState<Song[]>([]);
   const [ytContinuation, setYtContinuation] = useState<string | undefined>(undefined);
   const [ytLoadedFor, setYtLoadedFor] = useState('');
+  const [artistResults, setArtistResults] = useState<ArtistResult[]>([]);
+  const [artistsLoadedFor, setArtistsLoadedFor] = useState('');
+  const [albumResults, setAlbumResults] = useState<AlbumResult[]>([]);
+  const [albumsLoadedFor, setAlbumsLoadedFor] = useState('');
   const [recentSearches, setRecentSearches] = useState<string[]>(() => getSavedSearches());
+  // As-you-type suggestions: live JioSaavn quick matches (max 6).
+  const [suggestions, setSuggestions] = useState<Song[]>([]);
+  const [showSuggest, setShowSuggest] = useState(false);
+  const suggestToken = useRef(0);
 
   // --- Library (local only) ---
   const [liked, setLiked] = useState<Song[]>(() => getLikedSongs());
@@ -108,6 +122,17 @@ export default function App() {
   const [fullTab, setFullTab] = useState<FullTab>('player');
   const [lyrics, setLyrics] = useState<FetchLyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [playingFrom, setPlayingFrom] = useState<string | null>(null);
+
+  // --- Autoplay (Up Next) ---
+  const [autoplayOn, setAutoplayOnState] = useState<boolean>(() => getAutoplayOn());
+  const [autoplaySongs, setAutoplaySongs] = useState<Song[]>([]);
+  const [autoplayLoading, setAutoplayLoading] = useState(false);
+  const autoplaySeed = useRef('');
+
+  // --- Home: "More like <artist>" shelf, built from the last played song ---
+  const [relatedShelf, setRelatedShelf] = useState<Shelf>(EMPTY_SHELF);
+  const [relatedArtist, setRelatedArtist] = useState<string | null>(null);
 
   // --- Sheets / toast ---
   const [menuSong, setMenuSong] = useState<Song | null>(null);
@@ -177,7 +202,88 @@ export default function App() {
     };
   }, []);
 
-  // --- Lyrics: fetch when the Lyrics tab is opened for the current song ---
+  // --- "More like <artist>" — Home re-personalises after playback ---
+  const relatedFetchedFor = useRef('');
+  useEffect(() => {
+    if (!current) return;
+    const artist = primaryArtistName(current);
+    if (!artist || artist === 'Unknown artist') return;
+    if (relatedFetchedFor.current === `${current.id}:${artist}`) return;
+    relatedFetchedFor.current = `${current.id}:${artist}`;
+    let cancelled = false;
+    setRelatedArtist(artist);
+    setRelatedShelf(EMPTY_SHELF);
+    searchSongs(artist, 0, 10)
+      .then((res) => {
+        if (cancelled) return;
+        setRelatedShelf({ loading: false, error: null, songs: res.results.filter((s) => s.id !== current.id) });
+      })
+      .catch(() => {
+        if (!cancelled) setRelatedShelf({ loading: false, error: 'Unavailable.', songs: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id]);
+
+  // --- Autoplay: generate similar songs when the queue runs low ---
+  useEffect(() => {
+    if (!autoplayOn) {
+      setAutoplaySongs([]);
+      autoplaySeed.current = '';
+      return;
+    }
+    if (!current) return;
+    const remaining = queue.length - queueIndex - 1;
+    if (remaining > 3) return;
+    if (autoplaySeed.current === current.id && autoplaySongs.length > 0) return;
+    const seed = current.id;
+    autoplaySeed.current = seed;
+    setAutoplayLoading(true);
+    const artist = primaryArtistName(current);
+    const queries = [artist, current.album?.name, 'Top Hits 2026'].filter(Boolean) as string[];
+    void (async () => {
+      let found: Song[] = [];
+      for (const q of queries) {
+        try {
+          const res = await searchSongs(q, 0, 20);
+          if (res.results.length > 0) {
+            found = res.results;
+            break;
+          }
+        } catch {
+          // Try the next fallback query.
+        }
+      }
+      if (autoplaySeed.current !== seed) return;
+      const seen = new Set([...queue.map((s) => s.id), ...history.map((h) => h.song.id), seed]);
+      setAutoplaySongs(found.filter((s) => !seen.has(s.id)).slice(0, 20));
+      setAutoplayLoading(false);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id, queue.length, queueIndex, autoplayOn]);
+
+  // --- As-you-type suggestions (debounced 300ms, max 6) ---
+  useEffect(() => {
+    const term = searchInput.trim();
+    if (term.length < 2) {
+      setSuggestions([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const token = ++suggestToken.current;
+      void searchSongs(term, 0, 6)
+        .then((res) => {
+          if (token === suggestToken.current) setSuggestions(res.results);
+        })
+        .catch(() => {
+          // Suggestions are best-effort — the full search still works.
+        });
+    }, 300);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchInput]);
   useEffect(() => {
     if (!showFull || fullTab !== 'lyrics' || !current) return;
     const token = ++lyricsToken.current;
@@ -257,7 +363,7 @@ export default function App() {
   );
 
   const playSong = useCallback(
-    (song: Song, contextList?: Song[]) => {
+    (song: Song, contextList?: Song[], contextName?: string) => {
       const list = contextList && contextList.length > 0 ? contextList : [song];
       const index = Math.max(0, list.findIndex((s) => s.id === song.id));
       const token = ++resolveToken.current;
@@ -265,11 +371,94 @@ export default function App() {
       setQueueIndex(index);
       setCurrentTime(0);
       setDuration(song.duration ?? 0);
+      if (contextName) setPlayingFrom(contextName);
       setHistory(addSongToHistory(song));
       void resolveAndPlay(list[index], token);
     },
     [resolveAndPlay],
   );
+
+  /** Move a queue row (drag reorder in Up Next) — playing index follows. */
+  const moveQueue = useCallback(
+    (from: number, to: number) => {
+      if (from === to || from < 0 || to < 0 || from >= queue.length || to >= queue.length) return;
+      const next = [...queue];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      let ni = queueIndex;
+      if (from === queueIndex) ni = to;
+      else if (from < queueIndex && to >= queueIndex) ni = queueIndex - 1;
+      else if (from > queueIndex && to <= queueIndex) ni = queueIndex + 1;
+      setQueue(next);
+      setQueueIndex(ni);
+    },
+    [queue, queueIndex],
+  );
+
+  /** Remove a queue row. Removing the current track advances playback. */
+  const removeQueueAt = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= queue.length) return;
+      const next = queue.filter((_, i) => i !== index);
+      if (index === queueIndex) {
+        if (next.length === 0) {
+          setQueue([]);
+          setQueueIndex(0);
+          setIsPlaying(false);
+          audioRef.current?.pause();
+          return;
+        }
+        const target = Math.min(index, next.length - 1);
+        const token = ++resolveToken.current;
+        setQueue(next);
+        setQueueIndex(target);
+        setCurrentTime(0);
+        setDuration(next[target].duration ?? 0);
+        setHistory(addSongToHistory(next[target]));
+        void resolveAndPlay(next[target], token);
+        return;
+      }
+      setQueue(next);
+      if (index < queueIndex) setQueueIndex(queueIndex - 1);
+    },
+    [queue, queueIndex, resolveAndPlay],
+  );
+
+  /** Play an autoplay-generated song: merge the generated list into the queue. */
+  const playGenerated = useCallback(
+    (song: Song) => {
+      const merged = [...queue.slice(0, queueIndex + 1), ...autoplaySongs];
+      const index = merged.findIndex((s) => s.id === song.id);
+      if (index < 0) {
+        playSong(song);
+        return;
+      }
+      const token = ++resolveToken.current;
+      setQueue(merged);
+      setQueueIndex(index);
+      setCurrentTime(0);
+      setDuration(song.duration ?? 0);
+      setPlayingFrom('Autoplay');
+      setAutoplaySongs([]);
+      autoplaySeed.current = '';
+      setHistory(addSongToHistory(song));
+      void resolveAndPlay(merged[index], token);
+    },
+    [queue, queueIndex, autoplaySongs, playSong, resolveAndPlay],
+  );
+
+  const toggleAutoplay = useCallback(() => {
+    const next = !autoplayOn;
+    setAutoplayOnState(next);
+    saveAutoplayOn(next);
+    if (!next) {
+      setAutoplaySongs([]);
+      autoplaySeed.current = '';
+      showToast('Autoplay is now off');
+    } else {
+      showToast('Autoplay is now on');
+    }
+  }, [autoplayOn, showToast]);
 
   const playAt = useCallback(
     (index: number) => {
@@ -416,29 +605,64 @@ export default function App() {
     }
   }, []);
 
+  const runArtistSearch = useCallback(async (q: string) => {
+    setSearchLoading(true);
+    setSearchError(null);
+    try {
+      const res = await searchArtists(q, 0, 12);
+      setArtistResults(res.results);
+      setArtistsLoadedFor(q);
+    } catch (error) {
+      setArtistResults([]);
+      setSearchError(error instanceof Error ? error.message : 'Artist search failed.');
+    } finally {
+      setSearchLoading(false);
+    }
+  }, []);
+
+  const runAlbumSearch = useCallback(async (q: string) => {
+    setSearchLoading(true);
+    setSearchError(null);
+    try {
+      const res = await searchAlbums(q, 0, 12);
+      setAlbumResults(res.results);
+      setAlbumsLoadedFor(q);
+    } catch (error) {
+      setAlbumResults([]);
+      setSearchError(error instanceof Error ? error.message : 'Album search failed.');
+    } finally {
+      setSearchLoading(false);
+    }
+  }, []);
+
   const submitSearch = useCallback(
     (raw: string) => {
       const q = raw.trim();
       if (!q) return;
       setQuery(q);
-      setSearchSource('songs');
+      setSearchFilter('songs');
+      setShowSuggest(false);
+      setSuggestions([]);
       setRecentSearches(addSearchQuery(q));
       setYtResults([]);
       setYtContinuation(undefined);
       setYtLoadedFor('');
+      setArtistsLoadedFor('');
+      setAlbumsLoadedFor('');
       void runSongSearch(q, 0, false);
     },
     [runSongSearch],
   );
 
-  const switchSearchSource = useCallback(
-    (source: SearchSource) => {
-      setSearchSource(source);
-      if (source === 'youtube' && query && ytLoadedFor !== query) {
-        void runYoutubeSearch(query);
-      }
+  const switchSearchFilter = useCallback(
+    (filter: SearchFilter) => {
+      setSearchFilter(filter);
+      if (!query) return;
+      if (filter === 'youtube' && ytLoadedFor !== query) void runYoutubeSearch(query);
+      if (filter === 'artists' && artistsLoadedFor !== query) void runArtistSearch(query);
+      if (filter === 'albums' && albumsLoadedFor !== query) void runAlbumSearch(query);
     },
-    [query, ytLoadedFor, runYoutubeSearch],
+    [query, ytLoadedFor, artistsLoadedFor, albumsLoadedFor, runYoutubeSearch, runArtistSearch, runAlbumSearch],
   );
 
   // --- Library actions (all local) ---
@@ -575,8 +799,15 @@ export default function App() {
   };
 
   // Horizontal artwork-card shelf (YouTube Music home layout) with
-  // Play all + Shuffle in the section header.
-  const renderShelf = (shelf: Shelf, title: string, sub: string, keyPrefix: string) => {
+  // Play all + Shuffle in the section header, a "More" pill, and
+  // Previous/Next arrows that PAGE the carousel by one screen.
+  const pageShelf = (key: string, dir: 1 | -1) => {
+    const el = shelfRefs.current[key];
+    if (!el) return;
+    el.scrollBy({ left: dir * el.clientWidth, behavior: 'smooth' });
+  };
+
+  const renderShelf = (shelf: Shelf, title: string, sub: string, keyPrefix: string, moreQuery: string) => {
     if (!shelf.loading && shelf.songs.length === 0) return null;
     return (
       <section className="section">
@@ -585,11 +816,30 @@ export default function App() {
           <span className="sub">{sub}</span>
           {!shelf.loading && shelf.songs.length > 0 ? (
             <span className="section-actions">
+              <button type="button" className="more-pill" onClick={() => goSearch(moreQuery)}>
+                More
+              </button>
+              <button
+                type="button"
+                className="shelf-nav-btn"
+                aria-label={`Previous: ${title}`}
+                onClick={() => pageShelf(keyPrefix, -1)}
+              >
+                <ChevronLeft />
+              </button>
+              <button
+                type="button"
+                className="shelf-nav-btn"
+                aria-label={`Next: ${title}`}
+                onClick={() => pageShelf(keyPrefix, 1)}
+              >
+                <ChevronRight />
+              </button>
               <button
                 type="button"
                 className="play-all-btn"
                 aria-label={`Play all: ${title}`}
-                onClick={() => playSong(shelf.songs[0], shelf.songs)}
+                onClick={() => playSong(shelf.songs[0], shelf.songs, title)}
               >
                 <Play size={15} /> Play all
               </button>
@@ -607,14 +857,20 @@ export default function App() {
         {shelf.loading ? (
           <div className="spinner"><span className="spin" />&nbsp;Loading…</div>
         ) : (
-          <div className="shelf-scroll">
+          <div
+            className="shelf-scroll"
+            ref={(el) => {
+              shelfRefs.current[keyPrefix] = el;
+            }}
+          >
             {shelf.songs.map((song) => (
               <ShelfCard
                 key={`${keyPrefix}-${song.id}`}
                 song={song}
                 isCurrent={current?.id === song.id}
                 isPlaying={isPlaying}
-                onPlay={(s) => playSong(s, shelf.songs)}
+                onPlay={(s) => playSong(s, shelf.songs, title)}
+                onMenu={(s) => openMenu(s)}
               />
             ))}
           </div>
@@ -690,7 +946,7 @@ export default function App() {
                       type="button"
                       className="play-all-btn"
                       aria-label="Play all recently played"
-                      onClick={() => playSong(history[0].song, history.map((h) => h.song))}
+                      onClick={() => playSong(history[0].song, history.map((h) => h.song), 'Jump back in')}
                     >
                       <Play size={15} /> Play all
                     </button>
@@ -711,60 +967,142 @@ export default function App() {
                       song={item.song}
                       isCurrent={current?.id === item.song.id}
                       isPlaying={isPlaying}
-                      onPlay={(s) => playSong(s, history.map((h) => h.song))}
+                      onPlay={(s) => playSong(s, history.map((h) => h.song), 'Jump back in')}
+                      onMenu={(s) => openMenu(s)}
                     />
                   ))}
                 </div>
               </section>
             ) : null}
 
-            {renderShelf(quickPicks, 'Quick picks', 'Made for you', 'qp')}
-            {renderShelf(charts, 'Charts', 'Top songs right now', 'ch')}
-            {renderShelf(ytTrending, 'Trending on YouTube', 'What everyone is watching', 'yt')}
+            {relatedArtist && relatedShelf.songs.length > 0
+              ? renderShelf(relatedShelf, `More like ${relatedArtist}`, 'Because you played them', 'rel', relatedArtist)
+              : null}
+
+            {renderShelf(quickPicks, 'Quick picks', 'Made for you', 'qp', 'Top Hits 2026')}
+            {renderShelf(charts, 'Charts', 'Top songs right now', 'ch', 'Bollywood Hits')}
+            {renderShelf(ytTrending, 'Trending on YouTube', 'What everyone is watching', 'yt', 'trending music')}
           </>
+        ) : null}
+
+        {tab === 'explore' ? (
+          <Explore
+            current={current}
+            isPlaying={isPlaying}
+            onPlay={(s, list, name) => playSong(s, list, name)}
+            onMenu={(s) => openMenu(s)}
+            onSearch={(q) => goSearch(q)}
+          />
         ) : null}
 
         {tab === 'search' ? (
           <>
-            <form
-              className="searchbar"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitSearch(searchInput);
-              }}
-            >
-              <Search size={20} />
-              <input
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search songs, artists, albums"
-                aria-label="Search songs, artists, albums"
-              />
-              {searchInput ? (
-                <button type="button" aria-label="Clear search" onClick={() => setSearchInput('')}>
-                  <X size={18} />
-                </button>
-              ) : null}
-            </form>
+            <div className="search-wrap">
+              <form
+                className="searchbar"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitSearch(searchInput);
+                }}
+              >
+                <Search size={20} />
+                <input
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  onFocus={() => setShowSuggest(true)}
+                  onBlur={() => window.setTimeout(() => setShowSuggest(false), 150)}
+                  placeholder="Search songs, artists, albums"
+                  aria-label="Search songs, artists, albums"
+                />
+                {searchInput ? (
+                  <button type="button" aria-label="Clear search" onClick={() => setSearchInput('')}>
+                    <X size={18} />
+                  </button>
+                ) : null}
+              </form>
 
-            <div className="chip-row">
-              <button
-                type="button"
-                className={`chip${searchSource === 'songs' ? ' active' : ''}`}
-                onClick={() => switchSearchSource('songs')}
-              >
-                Songs
-              </button>
-              <button
-                type="button"
-                className={`chip${searchSource === 'youtube' ? ' active' : ''}`}
-                onClick={() => switchSearchSource('youtube')}
-              >
-                YouTube
-              </button>
+              {/* As-you-type suggestions: recent searches first, then live matches. */}
+              {showSuggest && searchInput.trim().length >= 2 ? (
+                (() => {
+                  const term = searchInput.trim().toLowerCase();
+                  const recentMatches = recentSearches.filter((t) => t.toLowerCase().includes(term)).slice(0, 3);
+                  if (recentMatches.length === 0 && suggestions.length === 0) return null;
+                  return (
+                    <div className="suggest-drop" role="listbox" aria-label="Search suggestions">
+                      {recentMatches.length > 0 ? (
+                        <>
+                          <div className="suggest-head">Recent</div>
+                          {recentMatches.map((t) => (
+                            <button
+                              key={`rs-${t}`}
+                              type="button"
+                              className="suggest-row"
+                              onClick={() => submitSearch(t)}
+                            >
+                              <History size={18} />
+                              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t}</span>
+                            </button>
+                          ))}
+                        </>
+                      ) : null}
+                      {suggestions.length > 0 ? (
+                        <>
+                          <div className="suggest-head">Songs</div>
+                          {suggestions.slice(0, 6).map((song) => (
+                            <button
+                              key={`sg-${song.id}`}
+                              type="button"
+                              className="suggest-row"
+                              onClick={() => {
+                                setShowSuggest(false);
+                                playSong(song, suggestions, 'Search results');
+                              }}
+                            >
+                              {song.artwork ? (
+                                <img src={song.artwork} alt="" style={{ width: 36, height: 36, borderRadius: 6, objectFit: 'cover', flex: 'none' }} />
+                              ) : (
+                                <Music2 size={18} />
+                              )}
+                              <span style={{ flex: 1, minWidth: 0 }}>
+                                <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{song.name}</span>
+                                <span className="suggest-sub" style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  Song • {artistLine(song)}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
+                        </>
+                      ) : null}
+                    </div>
+                  );
+                })()
+              ) : null}
             </div>
 
-            {searchSource === 'youtube' ? <div className="notice-banner">{YT_NOTE}</div> : null}
+            <div className="chip-row">
+              {(['songs', 'youtube', 'artists', 'albums'] as SearchFilter[]).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  className={`chip${searchFilter === f ? ' active' : ''}`}
+                  onClick={() => switchSearchFilter(f)}
+                >
+                  {f === 'songs' ? 'Songs' : f === 'youtube' ? 'YouTube' : f === 'artists' ? 'Artists' : 'Albums'}
+                </button>
+              ))}
+              {searchFilter !== 'songs' ? (
+                <button
+                  type="button"
+                  className="chip"
+                  aria-label="Clear filters"
+                  onClick={() => switchSearchFilter('songs')}
+                >
+                  ✕ Clear filters
+                </button>
+              ) : null}
+            </div>
+
+            {searchFilter === 'youtube' ? <div className="notice-banner">{YT_NOTE}</div> : null}
 
             {!query ? (
               <section className="section">
@@ -804,11 +1142,15 @@ export default function App() {
             ) : (
               <>
                 {searchError ? <div className="error-banner">{searchError}</div> : null}
-                {searchLoading && (searchSource === 'songs' ? songResults.length === 0 : ytResults.length === 0) ? (
+                {searchLoading &&
+                (searchFilter === 'songs' ? songResults.length === 0
+                  : searchFilter === 'youtube' ? ytResults.length === 0
+                  : searchFilter === 'artists' ? artistResults.length === 0
+                  : albumResults.length === 0) ? (
                   <div className="spinner"><span className="spin" />&nbsp;Searching…</div>
                 ) : null}
 
-                {searchSource === 'songs' ? (
+                {searchFilter === 'songs' ? (
                   <section className="section">
                     {songResults.map((song) => (
                       <SongRow
@@ -817,7 +1159,7 @@ export default function App() {
                         isCurrent={current?.id === song.id}
                         isPlaying={isPlaying}
                         isLiked={likedIds.has(song.id)}
-                        onPlay={(s) => playSong(s, songResults)}
+                        onPlay={(s) => playSong(s, songResults, 'Search results')}
                         onToggleLike={toggleLike}
                         onMenu={(s) => openMenu(s)}
                       />
@@ -839,7 +1181,7 @@ export default function App() {
                       </button>
                     ) : null}
                   </section>
-                ) : (
+                ) : searchFilter === 'youtube' ? (
                   <section className="section">
                     {ytResults.map((song) => (
                       <SongRow
@@ -848,7 +1190,7 @@ export default function App() {
                         isCurrent={current?.id === song.id}
                         isPlaying={isPlaying}
                         isLiked={likedIds.has(song.id)}
-                        onPlay={(s) => playSong(s, ytResults)}
+                        onPlay={(s) => playSong(s, ytResults, 'Search results')}
                         onToggleLike={toggleLike}
                         onMenu={(s) => openMenu(s)}
                       />
@@ -868,6 +1210,68 @@ export default function App() {
                       >
                         {searchLoading ? 'Loading…' : 'Load more'}
                       </button>
+                    ) : null}
+                  </section>
+                ) : searchFilter === 'artists' ? (
+                  <section className="section">
+                    {artistResults.map((artist) => (
+                      <button
+                        key={artist.id ?? artist.name}
+                        type="button"
+                        className="rank-row"
+                        onClick={() => {
+                          setSearchInput(artist.name);
+                          submitSearch(artist.name);
+                        }}
+                      >
+                        {artist.artwork ? (
+                          <img className="rank-avatar" src={artist.artwork} alt="" loading="lazy" />
+                        ) : (
+                          <span className="rank-avatar-fallback"><Music2 size={20} /></span>
+                        )}
+                        <span className="song-meta">
+                          <span className="song-title" style={{ display: 'block' }}>{artist.name}</span>
+                          <span className="song-sub" style={{ display: 'block' }}>{artist.role ?? 'Artist'}</span>
+                        </span>
+                      </button>
+                    ))}
+                    {!searchLoading && artistResults.length === 0 && !searchError ? (
+                      <div className="empty">
+                        <div className="big">No artists for “{query}”</div>
+                        <p>Check the spelling, or try the Songs tab.</p>
+                      </div>
+                    ) : null}
+                  </section>
+                ) : (
+                  <section className="section">
+                    {albumResults.map((album) => (
+                      <button
+                        key={album.id ?? album.name}
+                        type="button"
+                        className="rank-row"
+                        onClick={() => {
+                          setSearchInput(album.name);
+                          submitSearch(album.name);
+                        }}
+                      >
+                        {album.artwork ? (
+                          <img className="playlist-cover" src={album.artwork} alt="" loading="lazy" />
+                        ) : (
+                          <span className="playlist-cover-fallback"><Music2 size={20} /></span>
+                        )}
+                        <span className="song-meta">
+                          <span className="song-title" style={{ display: 'block' }}>{album.name}</span>
+                          <span className="song-sub" style={{ display: 'block' }}>
+                            {[album.artist, album.year].filter(Boolean).join(' • ') || 'Album'}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                    {!searchLoading && albumResults.length === 0 && !searchError ? (
+                      <div className="empty">
+                        <div className="big">No albums for “{query}”</div>
+                        <p>Check the spelling, or try the Songs tab.</p>
+                      </div>
                     ) : null}
                   </section>
                 )}
@@ -928,7 +1332,7 @@ export default function App() {
                     isCurrent={current?.id === song.id}
                     isPlaying={isPlaying}
                     isLiked={likedIds.has(song.id)}
-                    onPlay={(s) => playSong(s, openPlaylist.songs)}
+                    onPlay={(s) => playSong(s, openPlaylist.songs, openPlaylist.name)}
                     onToggleLike={toggleLike}
                     onMenu={(s) => openMenu(s, openPlaylist.id)}
                   />
@@ -946,7 +1350,7 @@ export default function App() {
                   type="button"
                   className="lib-row"
                   onClick={() => {
-                    if (liked.length > 0) playSong(liked[0], liked);
+                    if (liked.length > 0) playSong(liked[0], liked, 'Liked songs');
                   }}
                 >
                   <span className="lib-icon red"><Heart fill="currentColor" /></span>
@@ -979,7 +1383,7 @@ export default function App() {
                       isCurrent={current?.id === song.id}
                       isPlaying={isPlaying}
                       isLiked
-                      onPlay={(s) => playSong(s, liked)}
+                      onPlay={(s) => playSong(s, liked, 'Liked songs')}
                       onToggleLike={toggleLike}
                       onMenu={(s) => openMenu(s)}
                     />
@@ -1046,7 +1450,7 @@ export default function App() {
                       isCurrent={current?.id === item.song.id}
                       isPlaying={isPlaying}
                       isLiked={likedIds.has(item.song.id)}
-                      onPlay={(s) => playSong(s, history.map((h) => h.song))}
+                      onPlay={(s) => playSong(s, history.map((h) => h.song), 'History')}
                       onToggleLike={toggleLike}
                       onMenu={(s) => openMenu(s)}
                     />
@@ -1078,6 +1482,14 @@ export default function App() {
             fullTab={fullTab}
             lyrics={lyrics}
             lyricsLoading={lyricsLoading}
+            playingFrom={playingFrom}
+            autoplayOn={autoplayOn}
+            autoplaySongs={autoplaySongs}
+            autoplayLoading={autoplayLoading}
+            onToggleAutoplay={toggleAutoplay}
+            onPlayGenerated={playGenerated}
+            onMoveQueue={moveQueue}
+            onRemoveQueue={removeQueueAt}
             onTogglePlay={togglePlay}
             onNext={playNext}
             onPrev={playPrev}
@@ -1100,8 +1512,8 @@ export default function App() {
           <button type="button" className={`nav-item${tab === 'home' ? ' active' : ''}`} onClick={() => setTab('home')}>
             <Home /> Home
           </button>
-          <button type="button" className={`nav-item${tab === 'search' ? ' active' : ''}`} onClick={() => setTab('search')}>
-            <Search /> Search
+          <button type="button" className={`nav-item${tab === 'explore' ? ' active' : ''}`} onClick={() => setTab('explore')}>
+            <Compass /> Explore
           </button>
           <button type="button" className={`nav-item${tab === 'library' ? ' active' : ''}`} onClick={() => setTab('library')}>
             <Library /> Library
@@ -1135,6 +1547,18 @@ export default function App() {
             >
               <Heart /> {likedIds.has(menuSong.id) ? 'Remove from Liked songs' : 'Add to Liked songs'}
             </button>
+            {queue.findIndex((s) => s.id === menuSong.id) >= 0 ? (
+              <button
+                type="button"
+                className="sheet-row danger"
+                onClick={() => {
+                  removeQueueAt(queue.findIndex((s) => s.id === menuSong.id));
+                  setMenuSong(null);
+                }}
+              >
+                <Trash2 /> Remove from queue
+              </button>
+            ) : null}
             {menuPlaylistId ? (
               <button
                 type="button"

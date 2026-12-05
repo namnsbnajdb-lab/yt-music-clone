@@ -32,6 +32,26 @@ export type Song = {
 
 export type SearchResponse = { results: Song[]; total: number };
 
+/** Artist row from /search/artists — avatar + name, tap to play their songs. */
+export type ArtistResult = {
+  id?: string;
+  name: string;
+  role?: string;
+  image?: ImageVariant[];
+  artwork?: string;
+};
+
+/** Album row from /search/albums — cover + name + artist + year. */
+export type AlbumResult = {
+  id?: string;
+  name: string;
+  artist?: string;
+  year?: string;
+  language?: string;
+  image?: ImageVariant[];
+  artwork?: string;
+};
+
 export type PlayedHistoryItem = { song: Song; playedAt: number };
 
 export type Playlist = {

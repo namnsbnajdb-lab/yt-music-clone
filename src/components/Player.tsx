@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
+  GripVertical,
   Heart,
   Languages,
   ListMusic,
@@ -16,6 +17,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { RepeatMode, Song } from '../types';
 import { artistLine } from '../services/musicApi';
@@ -25,6 +27,7 @@ import { extractPalette, glowBackground, miniTintBackground, NEUTRAL_PALETTE, ty
 import { formatDuration } from './SongRow';
 
 export type FullTab = 'player' | 'lyrics' | 'queue';
+export type AutoplayFilter = 'all' | 'popular' | 'discover';
 
 interface PlayerProps {
   current: Song | null;
@@ -43,6 +46,11 @@ interface PlayerProps {
   fullTab: FullTab;
   lyrics: FetchLyricsResult | null;
   lyricsLoading: boolean;
+  /** e.g. "Quick picks" — shown as "Playing from …" in the full player. */
+  playingFrom: string | null;
+  autoplayOn: boolean;
+  autoplaySongs: Song[];
+  autoplayLoading: boolean;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
@@ -56,12 +64,22 @@ interface PlayerProps {
   onSetFullTab: (tab: FullTab) => void;
   onPlayAt: (index: number) => void;
   onMenu: (song: Song) => void;
+  onToggleAutoplay: () => void;
+  /** Play a generated (autoplay) song — the app merges it into the queue. */
+  onPlayGenerated: (song: Song) => void;
+  /** Move a queue row from one absolute index to another. */
+  onMoveQueue: (from: number, to: number) => void;
+  /** Remove the queue row at an absolute index. */
+  onRemoveQueue: (index: number) => void;
 }
 
 function RepeatIcon({ repeat }: { repeat: RepeatMode }) {
   if (repeat === 'one') return <Repeat1 size={26} />;
   return <Repeat size={26} />;
 }
+
+/** Swipe-up threshold (px) to open the full player from the mini-player. */
+const SWIPE_THRESHOLD = 60;
 
 export function Player(props: PlayerProps) {
   const { current } = props;
@@ -76,12 +94,26 @@ export function Player(props: PlayerProps) {
   const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
 
   // --- Colour shift: palette drawn from the current track's artwork ---
-  // Extracted once per artwork URL (cached in the service). A failed
-  // extraction just keeps the neutral warm palette — playback is never
-  // touched by this.
   const [palette, setPalette] = useState<Palette>(NEUTRAL_PALETTE);
   const [glowLayers, setGlowLayers] = useState<{ key: number; palette: Palette }[]>([]);
   const glowKey = useRef(0);
+
+  // --- Full player slide open / close ---
+  // The player stays mounted through the 300ms slide-down so it can
+  // animate out instead of vanishing.
+  const [fpMounted, setFpMounted] = useState(false);
+  const [fpEntering, setFpEntering] = useState(false);
+  const [fpClosing, setFpClosing] = useState(false);
+
+  // --- Up Next: autoplay filter + drag reorder state ---
+  const [apFilter, setApFilter] = useState<AutoplayFilter>('all');
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
+  const queueListRef = useRef<HTMLDivElement | null>(null);
+  const dragState = useRef<{ from: number; pointerId: number } | null>(null);
+
+  // --- Swipe tracking ---
+  const swipeStart = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -108,6 +140,29 @@ export function Player(props: PlayerProps) {
     }, 750);
     return () => window.clearTimeout(timer);
   }, [palette]);
+
+  // Slide open / close lifecycle.
+  useEffect(() => {
+    if (props.showFull) {
+      setFpMounted(true);
+      setFpClosing(false);
+      setFpEntering(true);
+      const raf = window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => setFpEntering(false));
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (fpMounted) {
+      setFpClosing(true);
+      const timer = window.setTimeout(() => {
+        setFpMounted(false);
+        setFpClosing(false);
+      }, 300);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.showFull]);
 
   // New track: reset translation and stop any speech.
   useEffect(() => {
@@ -168,6 +223,67 @@ export function Player(props: PlayerProps) {
       });
   }, [translateLang, props.lyrics, props.current?.id]);
 
+  // --- Drag reorder (pointer-based, mouse + touch) -----------------------
+  // The handle is the only drag start point; vertical swipes on the
+  // lyrics/queue scroll areas still scroll normally.
+  useEffect(() => {
+    if (dragIndex === null) return;
+    const onMove = (e: PointerEvent) => {
+      const list = queueListRef.current;
+      if (!list) return;
+      const rows = Array.from(list.querySelectorAll<HTMLElement>('[data-queue-index]'));
+      let target: number | null = null;
+      for (const row of rows) {
+        const rect = row.getBoundingClientRect();
+        if (e.clientY < rect.top + rect.height / 2) {
+          target = Number(row.dataset.queueIndex);
+          break;
+        }
+      }
+      // Below every row = drop at the end (one past the last index).
+      if (target === null) target = props.queue.length;
+      // Don't show an indicator on the dragged row itself.
+      if (target === dragIndex || target === dragIndex + 1) target = null;
+      setDropIndex(target);
+    };
+    const onUp = () => {
+      const from = dragState.current?.from;
+      const to = dropIndex;
+      dragState.current = null;
+      setDragIndex(null);
+      setDropIndex(null);
+      if (from !== undefined && to !== null && to !== from && to !== from + 1) {
+        // `to` is an insertion point in the list with the row still in
+        // place; after removal the index shifts by one when moving down.
+        props.onMoveQueue(from, to > from ? to - 1 : to);
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dragIndex, dropIndex, props.queue.length]);
+
+  const startDrag = (e: React.PointerEvent, index: number) => {
+    e.preventDefault();
+    dragState.current = { from: index, pointerId: e.pointerId };
+    setDragIndex(index);
+    setDropIndex(null);
+  };
+
+  // --- Autoplay generated list, filtered (generated list only) -----------
+  const displayedGenerated = useMemo(() => {
+    const list = props.autoplaySongs;
+    if (apFilter === 'popular') return [...list].sort((a, b) => (b.playCount ?? 0) - (a.playCount ?? 0));
+    if (apFilter === 'discover') return [...list].sort(() => Math.random() - 0.5);
+    return list;
+  }, [props.autoplaySongs, apFilter]);
+
   if (!current) return null;
 
   const progress = props.duration > 0 ? Math.min(1, props.currentTime / props.duration) : 0;
@@ -209,10 +325,42 @@ export function Player(props: PlayerProps) {
     }
   };
 
+  // --- Swipe: up on the mini-player opens, down on the header closes ----
+  const onMiniTouchStart = (e: React.TouchEvent) => {
+    const t = e.touches[0];
+    swipeStart.current = { x: t.clientX, y: t.clientY };
+  };
+  const onMiniTouchEnd = (e: React.TouchEvent) => {
+    const start = swipeStart.current;
+    swipeStart.current = null;
+    if (!start) return;
+    const t = e.changedTouches[0];
+    const dy = t.clientY - start.y;
+    const dx = t.clientX - start.x;
+    if (dy < -SWIPE_THRESHOLD && Math.abs(dy) > Math.abs(dx)) props.onOpenFull();
+  };
+  const onHeaderTouchStart = (e: React.TouchEvent) => {
+    const t = e.touches[0];
+    swipeStart.current = { x: t.clientX, y: t.clientY };
+  };
+  const onHeaderTouchEnd = (e: React.TouchEvent) => {
+    const start = swipeStart.current;
+    swipeStart.current = null;
+    if (!start) return;
+    const t = e.changedTouches[0];
+    const dy = t.clientY - start.y;
+    const dx = t.clientX - start.x;
+    if (dy > SWIPE_THRESHOLD && Math.abs(dy) > Math.abs(dx)) props.onCloseFull();
+  };
+
+  // Up Next shows the current track first, then what follows.
+  const visibleQueue = props.queue.slice(props.queueIndex);
+
   return (
     <>
-      {/* Mini player — subtle tint of the current artwork's dominant colour */}
-      <div className="mini-player">
+      {/* Mini player — subtle tint of the current artwork's dominant colour.
+          Swipe up opens the full player; tap on the meta does the same. */}
+      <div className="mini-player" onTouchStart={onMiniTouchStart} onTouchEnd={onMiniTouchEnd}>
         <span
           key={palette.key || 'neutral'}
           className="mini-tint"
@@ -255,9 +403,15 @@ export function Player(props: PlayerProps) {
         </button>
       </div>
 
-      {/* Full player — background shifts with the artwork, every song */}
-      {props.showFull ? (
-        <div className="full-player" role="dialog" aria-label="Now playing">
+      {/* Full player — background shifts with the artwork, every song.
+          Slides up on open, slides down on close; swipe down on the
+          header (or tap the chevron) closes it. */}
+      {fpMounted ? (
+        <div
+          className={`full-player${fpEntering ? ' entering' : ''}${fpClosing ? ' closing' : ''}`}
+          role="dialog"
+          aria-label="Now playing"
+        >
           {glowLayers.map((layer, i) => (
             <div
               key={layer.key}
@@ -266,7 +420,8 @@ export function Player(props: PlayerProps) {
               style={{ background: glowBackground(layer.palette) }}
             />
           ))}
-          <div className="fp-top">
+          <div className="fp-grab" aria-hidden="true" />
+          <div className="fp-top" onTouchStart={onHeaderTouchStart} onTouchEnd={onHeaderTouchEnd}>
             <button type="button" className="icon-btn" aria-label="Close player" onClick={props.onCloseFull}>
               <ChevronDown size={26} />
             </button>
@@ -285,6 +440,9 @@ export function Player(props: PlayerProps) {
 
           {props.fullTab === 'player' ? (
             <div className="fp-body">
+              {props.playingFrom ? (
+                <div className="playing-from">Playing from <b>{props.playingFrom}</b></div>
+              ) : null}
               {current.artwork ? (
                 <img
                   className="fp-art"
@@ -465,36 +623,158 @@ export function Player(props: PlayerProps) {
                 <h2>Up next</h2>
                 <span className="sub">{props.queue.length} in queue</span>
               </div>
-              {props.queue.length === 0 ? (
+
+              {/* Autoplay */}
+              <div className="autoplay-row">
+                <div className="ap-meta">
+                  <div className="ap-title">Autoplay</div>
+                  <div className="ap-sub">Add similar content to the end of the queue</div>
+                </div>
+                <button
+                  type="button"
+                  className={`switch${props.autoplayOn ? ' on' : ''}`}
+                  role="switch"
+                  aria-checked={props.autoplayOn}
+                  aria-label="Autoplay"
+                  onClick={props.onToggleAutoplay}
+                />
+              </div>
+
+              {visibleQueue.length === 0 ? (
                 <div className="empty">
                   <div className="big">Queue is empty</div>
                   <p>Play any song and it will show up here.</p>
                 </div>
               ) : (
-                props.queue.map((song, i) => (
-                  <button
-                    key={`${song.id}-${i}`}
-                    type="button"
-                    className={`song-row${i === props.queueIndex ? ' playing' : ''}`}
-                    onClick={() => props.onPlayAt(i)}
-                  >
-                    {song.artwork ? (
-                      <img className="thumb" src={song.artwork} alt="" loading="lazy" />
-                    ) : (
-                      <span className="thumb" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-2)' }}>
-                        <ListMusic size={20} />
-                      </span>
-                    )}
-                    <span className="song-meta">
-                      <span className="song-title" style={{ display: 'block' }}>
-                        {i === props.queueIndex ? '▶ ' : ''}
-                        {song.name}
-                      </span>
-                      <span className="song-sub" style={{ display: 'block' }}>{artistLine(song)}</span>
-                    </span>
-                    <span className="duration">{formatDuration(song.duration)}</span>
-                  </button>
-                ))
+                <div ref={queueListRef}>
+                  {visibleQueue.map((song, relIdx) => {
+                    const i = props.queueIndex + relIdx;
+                    const isCurrentRow = i === props.queueIndex;
+                    const row = (
+                      <div
+                        key={`${song.id}-${i}`}
+                        data-queue-index={i}
+                        className={`queue-row${isCurrentRow ? ' playing' : ''}${dragIndex === i ? ' dragging' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="drag-handle"
+                          aria-label={`Drag to reorder ${song.name}`}
+                          onPointerDown={(e) => startDrag(e, i)}
+                        >
+                          <GripVertical />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={isCurrentRow ? (props.isPlaying ? 'Pause' : 'Play') : `Play ${song.name}`}
+                          onClick={() => (isCurrentRow ? props.onTogglePlay() : props.onPlayAt(i))}
+                          style={{ display: 'flex', alignItems: 'center', flex: 'none' }}
+                        >
+                          {song.artwork ? (
+                            <span className="thumb-wrap">
+                              <img className="thumb" src={song.artwork} alt="" loading="lazy" />
+                              {isCurrentRow ? (
+                                <span className="thumb-play" style={{ opacity: 1, background: 'rgba(0,0,0,0.55)' }} aria-hidden="true">
+                                  {props.isPlaying ? (
+                                    <span className="speaker-bars" aria-hidden="true"><span /><span /><span /></span>
+                                  ) : (
+                                    <Play size={18} fill="currentColor" />
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="thumb-play" aria-hidden="true">
+                                  <Play size={18} fill="currentColor" />
+                                </span>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="thumb" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-2)' }}>
+                              <ListMusic size={20} />
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => props.onPlayAt(i)}
+                          style={{ flex: 1, minWidth: 0, textAlign: 'left' }}
+                        >
+                          <span className="song-meta">
+                            <span className="song-title" style={{ display: 'block' }}>{song.name}</span>
+                            <span className="song-sub" style={{ display: 'block' }}>{artistLine(song)}</span>
+                          </span>
+                        </button>
+                        <span className="duration">{formatDuration(song.duration)}</span>
+                        <button
+                          type="button"
+                          className="queue-remove"
+                          aria-label={`Remove ${song.name} from queue`}
+                          onClick={() => props.onRemoveQueue(i)}
+                        >
+                          <X size={17} />
+                        </button>
+                      </div>
+                    );
+                    // Live drop indicator above the row the pointer is over.
+                    return (
+                      <div key={`wrap-${song.id}-${i}`}>
+                        {dropIndex === i ? <div className="drop-indicator" aria-hidden="true" /> : null}
+                        {row}
+                      </div>
+                    );
+                  })}
+                  {dropIndex === props.queue.length ? <div className="drop-indicator" aria-hidden="true" /> : null}
+                </div>
+              )}
+
+              {/* Autoplay-generated section */}
+              {props.autoplayOn ? (
+                <>
+                  <div className="autoplay-divider">Autoplay is on</div>
+                  <div className="chip-row" style={{ padding: '4px 16px 8px' }}>
+                    {(['all', 'popular', 'discover'] as AutoplayFilter[]).map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        className={`chip${apFilter === f ? ' active' : ''}`}
+                        onClick={() => setApFilter(f)}
+                      >
+                        {f === 'all' ? 'All' : f === 'popular' ? 'Popular' : 'Discover'}
+                      </button>
+                    ))}
+                  </div>
+                  {props.autoplayLoading ? (
+                    <div className="spinner"><span className="spin" />&nbsp;Finding similar songs…</div>
+                  ) : displayedGenerated.length === 0 ? (
+                    <div className="empty">
+                      <div className="big">Nothing similar yet</div>
+                      <p>Similar songs will appear here as the queue runs low.</p>
+                    </div>
+                  ) : (
+                    displayedGenerated.map((song) => (
+                      <button
+                        key={`ap-${song.id}`}
+                        type="button"
+                        className="song-row"
+                        onClick={() => props.onPlayGenerated(song)}
+                      >
+                        {song.artwork ? (
+                          <img className="thumb" src={song.artwork} alt="" loading="lazy" />
+                        ) : (
+                          <span className="thumb" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-2)' }}>
+                            <ListMusic size={20} />
+                          </span>
+                        )}
+                        <span className="song-meta">
+                          <span className="song-title" style={{ display: 'block' }}>{song.name}</span>
+                          <span className="song-sub" style={{ display: 'block' }}>{artistLine(song)}</span>
+                        </span>
+                        <span className="duration">{formatDuration(song.duration)}</span>
+                      </button>
+                    ))
+                  )}
+                </>
+              ) : (
+                <div className="autoplay-divider">Autoplay is off</div>
               )}
             </div>
           ) : null}
