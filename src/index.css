@@ -81,8 +81,16 @@ img { display: block; }
 .content.no-player { padding-bottom: calc(var(--nav-h) + 24px + env(safe-area-inset-bottom)); }
 .section { padding: 18px 16px 4px; }
 .section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
-.section-head h2 { font-size: 19px; margin: 0; font-weight: 700; }
+.section-head h2 { font-size: 20px; margin: 0; font-weight: 700; letter-spacing: -0.2px; }
 .section-head .sub { color: var(--text-2); font-size: 13px; }
+.section-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
+.play-all-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 14px; border-radius: 18px; font-size: 13px; font-weight: 700;
+  background: var(--text); color: #000; white-space: nowrap;
+}
+.play-all-btn:active { opacity: 0.85; }
+.play-all-btn svg { width: 15px; height: 15px; }
 .chip-row { display: flex; gap: 8px; overflow-x: auto; padding: 12px 16px 4px; scrollbar-width: none; }
 .chip-row::-webkit-scrollbar { display: none; }
 .chip {
@@ -119,6 +127,42 @@ img { display: block; }
   vertical-align: 1px;
 }
 .duration { color: var(--text-2); font-size: 13px; flex: none; }
+
+/* ---------- Horizontal card shelves (YouTube Music home layout) ---------- */
+.shelf-scroll {
+  display: flex; gap: 12px; overflow-x: auto;
+  scroll-snap-type: x mandatory; overscroll-behavior-x: contain;
+  padding: 2px 0 14px; scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.shelf-scroll::-webkit-scrollbar { display: none; }
+.shelf-card {
+  flex: 0 0 148px; width: 148px; scroll-snap-align: start;
+  text-align: left; min-width: 0;
+}
+.shelf-art {
+  position: relative; display: block; width: 148px; height: 148px;
+  border-radius: 10px; overflow: hidden; background: var(--surface);
+}
+.shelf-art img { width: 100%; height: 100%; object-fit: cover; }
+.shelf-art-fallback {
+  width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-2);
+}
+.shelf-playing {
+  position: absolute; right: 8px; bottom: 8px; width: 32px; height: 32px; border-radius: 50%;
+  background: rgba(0, 0, 0, 0.65); color: #fff;
+  display: flex; align-items: center; justify-content: center;
+}
+.shelf-playing svg { width: 16px; height: 16px; }
+.shelf-paused { font-size: 12px; letter-spacing: 1px; }
+.shelf-title {
+  display: block; margin-top: 8px; font-size: 14px; font-weight: 600; line-height: 1.3;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.shelf-sub {
+  display: block; margin-top: 3px; font-size: 12px; color: var(--text-2); line-height: 1.3;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* ---------- Cards / shelves ---------- */
 .card-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; padding: 0 16px; }
@@ -183,11 +227,16 @@ img { display: block; }
   padding-bottom: env(safe-area-inset-bottom);
 }
 .mini-player {
+  position: relative; overflow: hidden;
   display: flex; align-items: center; gap: 10px;
   margin: 0 8px; padding: 6px 10px 6px 6px;
   background: var(--surface); border-radius: 10px;
   border: 1px solid var(--border);
 }
+/* Artwork tint wash — fades in whenever the track (and palette) changes. */
+.mini-tint { position: absolute; inset: 0; pointer-events: none; animation: tintIn 600ms ease; }
+@keyframes tintIn { from { opacity: 0; } to { opacity: 1; } }
+.mini-player > :not(.mini-tint) { position: relative; z-index: 1; }
 .mini-player img { width: 44px; height: 44px; border-radius: 6px; object-fit: cover; background: #000; flex: none; }
 .mini-meta { flex: 1; min-width: 0; text-align: left; }
 .mini-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -211,6 +260,15 @@ img { display: block; }
   display: flex; flex-direction: column; overflow: hidden;
   max-width: 760px; margin: 0 auto;
 }
+/* Colour-shift layers: one gradient layer per palette, stacked behind
+   the player content. The newest layer fades in over the previous one
+   (~600ms); the old layer is dropped after the fade. Only ONE layer
+   carries a gradient at a time per paint — no per-row effects, no blur. */
+.fp-glow-layer { position: absolute; inset: 0; pointer-events: none; }
+.fp-glow-layer.in { animation: glowIn 600ms ease; }
+@keyframes glowIn { from { opacity: 0; } to { opacity: 1; } }
+.full-player > .fp-top,
+.full-player > .fp-body { position: relative; z-index: 1; }
 .fp-top {
   display: flex; align-items: center; gap: 6px; padding: 8px 12px;
   border-bottom: 1px solid var(--border); flex: none;

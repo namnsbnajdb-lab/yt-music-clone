@@ -21,6 +21,7 @@ import type { RepeatMode, Song } from '../types';
 import { artistLine } from '../services/musicApi';
 import type { FetchLyricsResult, SyncedLyricLine } from '../services/lyricsApi';
 import { TRANSLATE_LANGS, speechLangFor, translateText, type TranslateLangCode } from '../services/translateApi';
+import { extractPalette, glowBackground, miniTintBackground, NEUTRAL_PALETTE, type Palette } from '../services/palette';
 import { formatDuration } from './SongRow';
 
 export type FullTab = 'player' | 'lyrics' | 'queue';
@@ -73,6 +74,40 @@ export function Player(props: PlayerProps) {
   const [speaking, setSpeaking] = useState(false);
   const translateToken = useRef(0);
   const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+
+  // --- Colour shift: palette drawn from the current track's artwork ---
+  // Extracted once per artwork URL (cached in the service). A failed
+  // extraction just keeps the neutral warm palette — playback is never
+  // touched by this.
+  const [palette, setPalette] = useState<Palette>(NEUTRAL_PALETTE);
+  const [glowLayers, setGlowLayers] = useState<{ key: number; palette: Palette }[]>([]);
+  const glowKey = useRef(0);
+
+  useEffect(() => {
+    let alive = true;
+    const url = current?.artwork;
+    if (!url) {
+      setPalette({ ...NEUTRAL_PALETTE, key: '' });
+      return;
+    }
+    void extractPalette(url).then((p) => {
+      if (alive) setPalette(p);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [current?.artwork]);
+
+  // Cross-fade: the previous palette layer stays underneath while the
+  // new one fades in over ~600ms, then the old layer is dropped.
+  useEffect(() => {
+    const key = ++glowKey.current;
+    setGlowLayers((prev) => [...prev.slice(-1), { key, palette }]);
+    const timer = window.setTimeout(() => {
+      setGlowLayers((prev) => prev.filter((l) => l.key === key));
+    }, 750);
+    return () => window.clearTimeout(timer);
+  }, [palette]);
 
   // New track: reset translation and stop any speech.
   useEffect(() => {
@@ -176,8 +211,14 @@ export function Player(props: PlayerProps) {
 
   return (
     <>
-      {/* Mini player */}
+      {/* Mini player — subtle tint of the current artwork's dominant colour */}
       <div className="mini-player">
+        <span
+          key={palette.key || 'neutral'}
+          className="mini-tint"
+          aria-hidden="true"
+          style={{ background: miniTintBackground(palette) }}
+        />
         <button
           type="button"
           className="mini-meta"
@@ -214,9 +255,17 @@ export function Player(props: PlayerProps) {
         </button>
       </div>
 
-      {/* Full player */}
+      {/* Full player — background shifts with the artwork, every song */}
       {props.showFull ? (
         <div className="full-player" role="dialog" aria-label="Now playing">
+          {glowLayers.map((layer, i) => (
+            <div
+              key={layer.key}
+              aria-hidden="true"
+              className={`fp-glow-layer${i === glowLayers.length - 1 ? ' in' : ''}`}
+              style={{ background: glowBackground(layer.palette) }}
+            />
+          ))}
           <div className="fp-top">
             <button type="button" className="icon-btn" aria-label="Close player" onClick={props.onCloseFull}>
               <ChevronDown size={26} />
@@ -237,7 +286,12 @@ export function Player(props: PlayerProps) {
           {props.fullTab === 'player' ? (
             <div className="fp-body">
               {current.artwork ? (
-                <img className="fp-art" src={current.artwork} alt={current.name} />
+                <img
+                  className="fp-art"
+                  src={current.artwork}
+                  alt={current.name}
+                  style={{ boxShadow: `0 16px 48px ${palette.vivid}40, 0 4px 16px rgba(0,0,0,0.5)` }}
+                />
               ) : (
                 <div className="fp-art-fallback"><Music2 size={64} /></div>
               )}

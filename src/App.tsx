@@ -39,6 +39,7 @@ import {
   saveVolume,
 } from './services/storage';
 import { SongRow } from './components/SongRow';
+import { ShelfCard } from './components/ShelfCard';
 import { Player, type FullTab } from './components/Player';
 
 type Tab = 'home' | 'search' | 'library';
@@ -51,7 +52,7 @@ interface Shelf {
 }
 
 const EMPTY_SHELF: Shelf = { loading: true, error: null, songs: [] };
-const MOOD_CHIPS = ['Top Hits', 'Bollywood Hits', 'Arijit Singh', 'Lo-fi Beats', 'Workout', 'Chill', 'Atif Aslam', 'Punjabi Hits'];
+const MOOD_CHIPS = ['Top Hits', 'Bollywood Hits', 'Arijit Singh', 'Lo-fi Beats', 'Workout', 'Chill', 'Atif Aslam', 'Punjabi Hits', 'Romantic', 'Party', '90s Hits', 'Sad Songs'];
 
 const YT_NOTE =
   'YouTube results play through the backup audio link. If one won’t play in the browser, try a Songs result instead — JioSaavn streams are the reliable path.';
@@ -573,6 +574,8 @@ export default function App() {
     submitSearch(q);
   };
 
+  // Horizontal artwork-card shelf (YouTube Music home layout) with
+  // Play all + Shuffle in the section header.
   const renderShelf = (shelf: Shelf, title: string, sub: string, keyPrefix: string) => {
     if (!shelf.loading && shelf.songs.length === 0) return null;
     return (
@@ -580,22 +583,41 @@ export default function App() {
         <div className="section-head">
           <h2>{title}</h2>
           <span className="sub">{sub}</span>
+          {!shelf.loading && shelf.songs.length > 0 ? (
+            <span className="section-actions">
+              <button
+                type="button"
+                className="play-all-btn"
+                aria-label={`Play all: ${title}`}
+                onClick={() => playSong(shelf.songs[0], shelf.songs)}
+              >
+                <Play size={15} /> Play all
+              </button>
+              <button
+                type="button"
+                className="icon-btn small"
+                aria-label={`Shuffle play: ${title}`}
+                onClick={() => shufflePlay(shelf.songs)}
+              >
+                <Shuffle size={19} />
+              </button>
+            </span>
+          ) : null}
         </div>
         {shelf.loading ? (
           <div className="spinner"><span className="spin" />&nbsp;Loading…</div>
         ) : (
-          shelf.songs.map((song) => (
-            <SongRow
-              key={`${keyPrefix}-${song.id}`}
-              song={song}
-              isCurrent={current?.id === song.id}
-              isPlaying={isPlaying}
-              isLiked={likedIds.has(song.id)}
-              onPlay={(s) => playSong(s, shelf.songs)}
-              onToggleLike={toggleLike}
-              onMenu={(s) => openMenu(s)}
-            />
-          ))
+          <div className="shelf-scroll">
+            {shelf.songs.map((song) => (
+              <ShelfCard
+                key={`${keyPrefix}-${song.id}`}
+                song={song}
+                isCurrent={current?.id === song.id}
+                isPlaying={isPlaying}
+                onPlay={(s) => playSong(s, shelf.songs)}
+              />
+            ))}
+          </div>
         )}
       </section>
     );
@@ -646,6 +668,10 @@ export default function App() {
       <main className={`content${current ? '' : ' no-player'}`}>
         {tab === 'home' ? (
           <>
+            <div className="section-head" style={{ padding: '18px 16px 0' }}>
+              <h2>Moods &amp; genres</h2>
+              <span className="sub">Pick a vibe</span>
+            </div>
             <div className="chip-row">
               {MOOD_CHIPS.map((chip) => (
                 <button key={chip} type="button" className="chip" onClick={() => goSearch(chip)}>
@@ -659,19 +685,36 @@ export default function App() {
                 <div className="section-head">
                   <h2>Jump back in</h2>
                   <span className="sub">Recently played</span>
+                  <span className="section-actions">
+                    <button
+                      type="button"
+                      className="play-all-btn"
+                      aria-label="Play all recently played"
+                      onClick={() => playSong(history[0].song, history.map((h) => h.song))}
+                    >
+                      <Play size={15} /> Play all
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn small"
+                      aria-label="Shuffle recently played"
+                      onClick={() => shufflePlay(history.map((h) => h.song))}
+                    >
+                      <Shuffle size={19} />
+                    </button>
+                  </span>
                 </div>
-                {history.slice(0, 6).map((item) => (
-                  <SongRow
-                    key={`hist-${item.song.id}`}
-                    song={item.song}
-                    isCurrent={current?.id === item.song.id}
-                    isPlaying={isPlaying}
-                    isLiked={likedIds.has(item.song.id)}
-                    onPlay={(s) => playSong(s, history.map((h) => h.song))}
-                    onToggleLike={toggleLike}
-                    onMenu={(s) => openMenu(s)}
-                  />
-                ))}
+                <div className="shelf-scroll">
+                  {history.slice(0, 10).map((item) => (
+                    <ShelfCard
+                      key={`hist-${item.song.id}`}
+                      song={item.song}
+                      isCurrent={current?.id === item.song.id}
+                      isPlaying={isPlaying}
+                      onPlay={(s) => playSong(s, history.map((h) => h.song))}
+                    />
+                  ))}
+                </div>
               </section>
             ) : null}
 
